@@ -37,6 +37,8 @@ export type BridgeConfig = {
   strictModel: boolean;
   workspace: string;
   timeoutMs: number;
+  /** Independent wall-clock limit for Grok context compaction requests. */
+  compactionTimeoutMs?: number;
   /** Path to TLS certificate file (e.g. Tailscale cert). When set with tlsKeyPath, server uses HTTPS. */
   tlsCertPath?: string;
   /** Path to TLS private key file. When set with tlsCertPath, server uses HTTPS. */
@@ -103,6 +105,7 @@ export function loadBridgeConfig(opts: EnvOptions = {}): BridgeConfig {
     strictModel: env.strictModel,
     workspace: env.workspace,
     timeoutMs: env.timeoutMs,
+    compactionTimeoutMs: env.compactionTimeoutMs,
     tlsCertPath: env.tlsCertPath,
     tlsKeyPath: env.tlsKeyPath,
     sessionsLogPath: env.sessionsLogPath,

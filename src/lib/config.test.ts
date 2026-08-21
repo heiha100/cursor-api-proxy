@@ -39,6 +39,7 @@ describe("loadBridgeConfig", () => {
         CURSOR_BRIDGE_STRICT_MODEL: "false",
         CURSOR_BRIDGE_WORKSPACE: "./my-workspace",
         CURSOR_BRIDGE_TIMEOUT_MS: "60000",
+        CURSOR_BRIDGE_COMPACTION_TIMEOUT_MS: "45000",
         CURSOR_BRIDGE_CHAT_ONLY_WORKSPACE: "false",
         CURSOR_BRIDGE_VERBOSE: "1",
         CURSOR_BRIDGE_TLS_CERT: "./certs/test.crt",
@@ -58,6 +59,7 @@ describe("loadBridgeConfig", () => {
     expect(path.isAbsolute(config.workspace)).toBe(true);
     expect(config.workspace).toContain("my-workspace");
     expect(config.timeoutMs).toBe(60000);
+    expect(config.compactionTimeoutMs).toBe(45000);
     expect(config.chatOnlyWorkspace).toBe(false);
     expect(config.chatOnlyWorkspaceExplicit).toBe(true);
     expect(config.verbose).toBe(true);

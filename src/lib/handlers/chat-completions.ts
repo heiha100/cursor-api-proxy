@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as http from "node:http";
+import * as path from "node:path";
 
 import type { BridgeConfig } from "../config.js";
 import type { CursorExecutionMode } from "../execution-mode.js";
@@ -57,6 +58,7 @@ import {
   chatToolOutputs,
   parseOpenAiFunctionTools,
   resolveToolChoice,
+  type ClientToolDefinition,
   type ClientToolOutput,
   type PendingClientToolCall,
 } from "../tool-types.js";
@@ -67,6 +69,12 @@ import {
   type ToolSessionRegistry,
 } from "../tool-session-registry.js";
 import type { ConversationSessionRegistry } from "../conversation-session-registry.js";
+import {
+  GROK_COMPACTION_INSTRUCTION,
+  isGrokCompactionRequest,
+  validateGrokCompactionOutput,
+} from "../grok-compaction.js";
+import { readKeychainToken } from "../token-cache.js";
 
 function isRateLimited(stderr: string): boolean {
   return /\b429\b|rate.?limit|too many requests/i.test(stderr);
@@ -383,6 +391,206 @@ async function writeStructuredChatTurn(opts: {
   return result;
 }
 
+async function handleGrokCompaction(opts: {
+  res: http.ServerResponse;
+  config: BridgeConfig;
+  body: OpenAiChatCompletionRequest;
+  messages: readonly any[];
+  cursorModel: string;
+  modelDisplayName?: string;
+  displayModel?: string;
+  id: string;
+  created: number;
+  toolCount: number;
+}): Promise<void> {
+  const timeoutMs = opts.config.compactionTimeoutMs ?? 90_000;
+  const keychainToken = readKeychainToken();
+  const executionConfig: BridgeConfig = {
+    ...opts.config,
+    timeoutMs,
+    acpEnv: {
+      ...opts.config.acpEnv,
+      ...(keychainToken
+        ? {
+            CURSOR_API_KEY: keychainToken,
+            CURSOR_AUTH_TOKEN: keychainToken,
+          }
+        : {}),
+    },
+    acpSkipAuthenticate:
+      opts.config.acpSkipAuthenticate || Boolean(keychainToken),
+  };
+  if (!executionConfig.useAcp) {
+    json(opts.res, 501, {
+      error: {
+        message: "Grok compaction isolation requires ACP mode",
+        code: "compaction_requires_acp",
+        type: "api_error",
+      },
+    });
+    return;
+  }
+
+  const { workspaceDir, tempDir } = resolveWorkspace(
+    executionConfig,
+    undefined,
+    true,
+  );
+  const isolatedConfigDir = path.join(workspaceDir, ".cursor");
+  const prompt = `${GROK_COMPACTION_INSTRUCTION}\n\n${buildPromptFromMessages(
+    [...opts.messages],
+  )}`;
+  const cmdArgs = buildAgentFixedArgs(
+    executionConfig,
+    workspaceDir,
+    opts.cursorModel,
+    false,
+    "ask",
+    true,
+  );
+  const abortController = new AbortController();
+  abortOnClientDisconnect(opts.res, abortController);
+  opts.res.setHeader("X-Cursor-Proxy-Request-Kind", "compaction");
+  console.log(
+    "[cursor-api-proxy] Grok compaction detected; dropping %d caller tool%s; timeout=%dms",
+    opts.toolCount,
+    opts.toolCount === 1 ? "" : "s",
+    timeoutMs,
+  );
+
+  reportRequestStart(undefined);
+  const startedAt = Date.now();
+  let out;
+  try {
+    out = await runAgentSync(
+      executionConfig,
+      workspaceDir,
+      true,
+      cmdArgs,
+      tempDir,
+      prompt,
+      isolatedConfigDir,
+      abortController.signal,
+      opts.modelDisplayName,
+      true,
+    );
+  } catch (error) {
+    const latencyMs = Date.now() - startedAt;
+    reportRequestEnd(undefined);
+    reportRequestError(undefined, latencyMs);
+    console.warn(
+      "[cursor-api-proxy] Grok compaction ACP startup failed: %s",
+      error instanceof Error ? error.message : String(error),
+    );
+    if (!opts.res.destroyed) {
+      json(opts.res, 502, {
+        error: {
+          message: "Cursor compaction failed to start",
+          code: "compaction_agent_error",
+          type: "api_error",
+        },
+      });
+    }
+    return;
+  }
+  const latencyMs = Date.now() - startedAt;
+  reportRequestEnd(undefined);
+
+  if (abortController.signal.aborted) return;
+  if (out.code !== 0) {
+    reportRequestError(undefined, latencyMs);
+    const toolViolation = out.stderr.includes("ACP tool call rejected");
+    const timeout = out.code === 124;
+    const code = toolViolation
+      ? "compaction_tool_violation"
+      : timeout
+        ? "compaction_timeout"
+        : "compaction_agent_error";
+    console.warn(
+      "[cursor-api-proxy] Grok compaction failed: code=%s duration=%dms",
+      code,
+      latencyMs,
+    );
+    json(opts.res, toolViolation ? 422 : 502, {
+      error: {
+        message: toolViolation
+          ? "Cursor attempted a tool call during text-only compaction"
+          : timeout
+            ? `Cursor compaction exceeded ${timeoutMs}ms`
+            : "Cursor compaction failed",
+        code,
+        type: "api_error",
+      },
+    });
+    return;
+  }
+
+  const validated = validateGrokCompactionOutput(out.stdout);
+  if (!validated.ok) {
+    reportRequestError(undefined, latencyMs);
+    json(opts.res, 502, {
+      error: {
+        message: `Cursor returned invalid compaction output: ${validated.reason}`,
+        code: "compaction_invalid_output",
+        type: "api_error",
+      },
+    });
+    return;
+  }
+
+  reportRequestSuccess(undefined, latencyMs);
+  const summary = validated.summary;
+  const promptTokens = Math.max(1, Math.round(prompt.length / 4));
+  const completionTokens = Math.max(1, Math.round(summary.length / 4));
+  const usage = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+  };
+  logTrafficResponse(
+    executionConfig.verbose,
+    opts.displayModel ?? opts.cursorModel,
+    summary,
+    !!opts.body.stream,
+  );
+
+  if (opts.body.stream) {
+    writeSseHeaders(opts.res);
+    const write = (delta: Record<string, unknown>, finishReason: string | null) =>
+      opts.res.write(
+        `data: ${JSON.stringify({
+          id: opts.id,
+          object: "chat.completion.chunk",
+          created: opts.created,
+          model: opts.displayModel,
+          choices: [{ index: 0, delta, finish_reason: finishReason }],
+          ...(finishReason ? { usage } : {}),
+        })}\n\n`,
+      );
+    write({ role: "assistant" }, null);
+    write({ content: summary }, null);
+    write({}, "stop");
+    opts.res.write("data: [DONE]\n\n");
+    opts.res.end();
+    return;
+  }
+
+  json(opts.res, 200, {
+    id: opts.id,
+    object: "chat.completion",
+    created: opts.created,
+    model: opts.displayModel,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: summary },
+        finish_reason: "stop",
+      },
+    ],
+    usage,
+  });
+}
+
 export async function handleChatCompletions(
   req: http.IncomingMessage,
   res: http.ServerResponse,
@@ -394,25 +602,38 @@ export async function handleChatCompletions(
 ): Promise<void> {
   const { config, lastRequestedModelRef, modelCacheRef } = ctx;
   const body = JSON.parse(rawBody || "{}") as OpenAiChatCompletionRequest;
-  let selectedTools;
+  const cleanMessages = sanitizeMessages(body.messages ?? []);
+  const compaction = isGrokCompactionRequest(
+    cleanMessages,
+    readHttpHeader(req.headers, "x-grok-request-kind"),
+  );
+  const rawToolCount =
+    (Array.isArray(body.tools) ? body.tools.length : 0) +
+    (Array.isArray(body.functions) ? body.functions.length : 0);
+  let selectedTools: ClientToolDefinition[];
   let toolInstruction: string | undefined;
   let requireToolCall = false;
   let maxParallelToolCalls: number | undefined;
   let submittedToolOutputs: ClientToolOutput[];
   try {
-    const parsedTools = parseOpenAiFunctionTools(body.tools, body.functions);
-    const choice = resolveToolChoice(
-      parsedTools,
-      body.tool_choice ?? body.function_call,
-      {
-      parallelToolCalls: (body as any).parallel_tool_calls,
-      },
-    );
-    selectedTools = choice.tools;
-    toolInstruction = choice.instruction;
-    requireToolCall = choice.required;
-    maxParallelToolCalls = choice.maxParallelToolCalls;
-    submittedToolOutputs = chatToolOutputs(body.messages ?? []);
+    if (compaction) {
+      selectedTools = [];
+      submittedToolOutputs = [];
+    } else {
+      const parsedTools = parseOpenAiFunctionTools(body.tools, body.functions);
+      const choice = resolveToolChoice(
+        parsedTools,
+        body.tool_choice ?? body.function_call,
+        {
+          parallelToolCalls: (body as any).parallel_tool_calls,
+        },
+      );
+      selectedTools = choice.tools;
+      toolInstruction = choice.instruction;
+      requireToolCall = choice.required;
+      maxParallelToolCalls = choice.maxParallelToolCalls;
+      submittedToolOutputs = chatToolOutputs(body.messages ?? []);
+    }
   } catch (error) {
     json(res, 400, {
       error: {
@@ -434,9 +655,6 @@ export async function handleChatCompletions(
     availableCursorIds: models.map((m) => m.id),
   });
   const cursorModel = decision.final;
-  const conversationKey = grokConversationId
-    ? ctx.conversationSessions.key(ownerKey, grokConversationId, cursorModel)
-    : undefined;
   rememberResolvedModel(cursorModel, lastRequestedModelRef);
   logModelResolution(config.verbose, decision);
   // When request is "default", use defaultModel for response display (dashboard) if set; else echo "default"
@@ -450,7 +668,25 @@ export async function handleChatCompletions(
   const id = `chatcmpl_${randomUUID().replace(/-/g, "")}`;
   const created = Math.floor(Date.now() / 1000);
 
-  const cleanMessages = sanitizeMessages(body.messages ?? []);
+  if (compaction) {
+    await handleGrokCompaction({
+      res,
+      config,
+      body,
+      messages: cleanMessages,
+      cursorModel,
+      modelDisplayName: modelCatalogName,
+      displayModel,
+      id,
+      created,
+      toolCount: rawToolCount,
+    });
+    return;
+  }
+
+  const conversationKey = grokConversationId
+    ? ctx.conversationSessions.key(ownerKey, grokConversationId, cursorModel)
+    : undefined;
   const requestFingerprint = conversationKey
     ? ctx.conversationSessions.fingerprint(cleanMessages)
     : undefined;

@@ -33,6 +33,8 @@ export type AcpRunOptions = {
   rawDebug?: boolean;
   /** When aborted, the ACP child is killed (same as CLI path). */
   signal?: AbortSignal;
+  /** Fail the run immediately if Cursor attempts any tool call. */
+  rejectToolCalls?: boolean;
 };
 
 export type AcpSyncResult = {
@@ -95,7 +97,7 @@ function buildAcpSpawnEnv(
 type AcpParsedMsg = {
   id?: number;
   method?: string;
-  params?: { update?: { sessionUpdate?: string; content?: { text?: string } } };
+  params?: Record<string, unknown>;
   result?: unknown;
   error?: { message?: string };
 };
@@ -158,6 +160,7 @@ function handleAcpNotification(
     stdin: NodeJS.WritableStream | null | undefined;
     onAgentTextChunk?: (text: string) => void;
     onAgentThoughtChunk?: (text: string) => void;
+    onSessionUpdate?: (update: Record<string, unknown>) => void;
   },
 ): boolean {
   if (msg.method === "session/update") {
@@ -165,6 +168,7 @@ function handleAcpNotification(
       sessionUpdate?: string;
       content?: { text?: string } | Array<{ content?: { text?: string }; text?: string }>;
     } | undefined;
+    if (update) opts.onSessionUpdate?.(update as Record<string, unknown>);
     const content = update?.content;
     const text = extractAcpUpdateText(content);
     const sessionUpdate = update?.sessionUpdate;
@@ -342,6 +346,7 @@ export function runAcpSync(
     let accumulated = "";
     let accumulatedThought = "";
     let resolved = false;
+    let sessionId: string | undefined;
 
     const onAbort = () => {
       killProcessTree(child, "SIGTERM");
@@ -424,6 +429,26 @@ export function runAcpSync(
           onAgentThoughtChunk: (text) => {
             accumulatedThought += text;
           },
+          onSessionUpdate: (update) => {
+            if (
+              opts.rejectToolCalls &&
+              (update.sessionUpdate === "tool_call" ||
+                update.sessionUpdate === "tool_call_update")
+            ) {
+              stderr +=
+                "\n[cursor-api-proxy] ACP tool call rejected for text-only request";
+              if (sessionId && child.stdin) {
+                child.stdin.write(
+                  `${JSON.stringify({
+                    jsonrpc: "2.0",
+                    method: "session/cancel",
+                    params: { sessionId },
+                  })}\n`,
+                );
+              }
+              finish(65);
+            }
+          },
         });
       } catch {
         /* ignore notification handler errors */
@@ -481,7 +506,7 @@ export function runAcpSync(
           sessionId?: string;
           models?: { availableModels?: AcpAvailableModel[] };
         };
-        const sessionId = sessionResult?.sessionId;
+        sessionId = sessionResult?.sessionId;
         if (!sessionId) {
           finish(1);
           return;

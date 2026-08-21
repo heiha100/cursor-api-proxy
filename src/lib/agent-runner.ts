@@ -89,6 +89,7 @@ export function runAgentSync(
   configDir?: string,
   signal?: AbortSignal,
   modelDisplayName?: string,
+  rejectToolCalls = false,
 ): Promise<AgentRunResult> {
   if (config.useAcp && typeof stdinPrompt === "string") {
     const invocation = acpInvocation(
@@ -110,6 +111,7 @@ export function runAgentSync(
       skipAuthenticate: config.acpSkipAuthenticate,
       rawDebug: config.acpRawDebug,
       signal,
+      rejectToolCalls,
     }).then((out) => {
       cacheTokenForAccount(configDir);
       if (tempDir) {

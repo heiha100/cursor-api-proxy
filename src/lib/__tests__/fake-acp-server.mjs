@@ -321,6 +321,39 @@ rl.on("line", (line) => {
       setTimeout(() => process.exit(7), 10);
       return;
     }
+    if (scenario === "compaction") {
+      const text = msg.params?.prompt?.[0]?.text ?? "";
+      if (mcpServers.length !== 0) {
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "compaction received MCP tools" },
+        });
+        return;
+      }
+      if (!text.includes("context-compaction request, not a coding task")) {
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "missing compaction isolation" },
+        });
+        return;
+      }
+      update("agent_message_chunk", {
+        content: {
+          text: `<summary>${"Faithful compacted context. ".repeat(4)}</summary>`,
+        },
+      });
+      send({ id: msg.id, result: {} });
+      return;
+    }
+    if (scenario === "compaction_tool_call") {
+      update("tool_call", {
+        toolCallId: "forbidden-tool",
+        title: "Run shell command",
+        kind: "execute",
+        status: "pending",
+      });
+      return;
+    }
     if (scenario === "tool_require_routing") {
       const text = msg.params?.prompt?.[0]?.text ?? "";
       if (!text.includes("use only the caller-provided MCP tools")) {

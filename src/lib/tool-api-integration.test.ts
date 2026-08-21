@@ -101,6 +101,12 @@ function sseData(text: string): any[] {
     .map((line) => JSON.parse(line.slice(6)));
 }
 
+const grokCompactionPrompt = [
+  "Your task is to produce a faithful, concise summary of the conversation so far.",
+  "Output the final summary inside a single <summary>...</summary> block.",
+  "IMPORTANT: Do NOT call or use any tools.",
+].join("\n");
+
 afterEach(async () => {
   await Promise.all(
     servers.splice(0).map(
@@ -681,5 +687,99 @@ describe("ACP tool session errors", () => {
     });
     expect(noStore.status).toBe(400);
     expect(JSON.parse(noStore.text).error.code).toBe("invalid_store");
+  });
+});
+
+describe("Grok compaction isolation", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "run_terminal_command",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+  ];
+
+  it("drops tools, skips session binding, and returns validated summary SSE", async () => {
+    const base = await start("compaction", {
+      chatOnlyWorkspace: false,
+      compactionTimeoutMs: 1_000,
+    });
+    const response = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        stream: true,
+        messages: [
+          { role: "user", content: "Do development work" },
+          { role: "user", content: grokCompactionPrompt },
+        ],
+        tools: [...tools, { type: "web_search" }],
+      },
+      { "x-grok-conv-id": "grok-compaction-isolated" },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cursor-proxy-request-kind")).toBe(
+      "compaction",
+    );
+    expect(response.headers.get("x-cursor-proxy-session-id")).toBeNull();
+    expect(response.headers.get("x-cursor-proxy-session-binding")).toBeNull();
+    const chunks = sseData(response.text);
+    expect(
+      chunks.some((chunk) =>
+        String(chunk.choices?.[0]?.delta?.content ?? "").startsWith(
+          "<summary>",
+        ),
+      ),
+    ).toBe(true);
+    expect(chunks.at(-1)?.choices?.[0]?.finish_reason).toBe("stop");
+  });
+
+  it("fails fast when Cursor attempts a tool during compaction", async () => {
+    const base = await start("compaction_tool_call", {
+      compactionTimeoutMs: 1_000,
+    });
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: grokCompactionPrompt }],
+      tools,
+    });
+
+    expect(response.status).toBe(422);
+    expect(JSON.parse(response.text).error.code).toBe(
+      "compaction_tool_violation",
+    );
+  });
+
+  it("rejects invalid summary output", async () => {
+    const base = await start("default", { compactionTimeoutMs: 1_000 });
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: grokCompactionPrompt }],
+      tools,
+    });
+
+    expect(response.status).toBe(502);
+    expect(JSON.parse(response.text).error.code).toBe(
+      "compaction_invalid_output",
+    );
+  });
+
+  it("keeps ordinary user summaries on the normal tool path", async () => {
+    const base = await start("tool_call");
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: "Summarize this source file" }],
+      tools,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cursor-proxy-request-kind")).toBeNull();
+    expect(JSON.parse(response.text).choices[0].finish_reason).toBe(
+      "tool_calls",
+    );
   });
 });
