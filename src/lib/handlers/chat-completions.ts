@@ -33,7 +33,11 @@ import {
 import { rememberResolvedModel, resolveModel } from "../resolve-model.js";
 import { resolveRequestMode } from "../resolve-mode.js";
 import { resolveWorkspace } from "../workspace.js";
-import { buildBridgeContextPreamble, BRIDGE_AGENT_PROMPT_SEPARATOR } from "../bridge-context-preamble.js";
+import {
+  buildBridgeContextPreamble,
+  BRIDGE_AGENT_PROMPT_SEPARATOR,
+  readHttpHeader,
+} from "../bridge-context-preamble.js";
 import { sanitizeMessages } from "../sanitize.js";
 import {
   getNextAccountConfigDir,
@@ -53,6 +57,7 @@ import {
   chatToolOutputs,
   parseOpenAiFunctionTools,
   resolveToolChoice,
+  type ClientToolOutput,
   type PendingClientToolCall,
 } from "../tool-types.js";
 import {
@@ -61,6 +66,7 @@ import {
   type ToolSessionRecord,
   type ToolSessionRegistry,
 } from "../tool-session-registry.js";
+import type { ConversationSessionRegistry } from "../conversation-session-registry.js";
 
 function isRateLimited(stderr: string): boolean {
   return /\b429\b|rate.?limit|too many requests/i.test(stderr);
@@ -71,6 +77,7 @@ export type ChatCompletionsCtx = {
   lastRequestedModelRef: { current?: string };
   modelCacheRef: ModelCacheRef;
   toolSessions: ToolSessionRegistry;
+  conversationSessions: ConversationSessionRegistry;
 };
 
 function chatToolCallWire(calls: readonly PendingClientToolCall[]) {
@@ -79,6 +86,162 @@ function chatToolCallWire(calls: readonly PendingClientToolCall[]) {
     type: "function" as const,
     function: { name: call.name, arguments: call.arguments },
   }));
+}
+
+function chatAssistantMessage(result: ToolTurnResult) {
+  const calls =
+    result.status === "tool_calls"
+      ? chatToolCallWire(result.toolCalls)
+      : undefined;
+  return {
+    role: "assistant",
+    content: result.text || (calls ? null : ""),
+    ...(result.reasoning ? { reasoning_content: result.reasoning } : {}),
+    ...(calls ? { tool_calls: calls } : {}),
+  };
+}
+
+function recordConversationTurn(
+  ctx: ChatCompletionsCtx,
+  opts: {
+    key?: string;
+    conversationId?: string;
+    model: string;
+    session: { sessionId?: string; cwd: string };
+    messages: readonly any[];
+    result: ToolTurnResult;
+  },
+) {
+  if (!opts.key || !opts.conversationId || !opts.session.sessionId) return;
+  ctx.conversationSessions.recordTurn({
+    key: opts.key,
+    conversationId: opts.conversationId,
+    model: opts.model,
+    cursorSessionId: opts.session.sessionId,
+    cwd: opts.session.cwd,
+    messages: [...opts.messages, chatAssistantMessage(opts.result)],
+  });
+}
+
+function recordPendingConversation(
+  ctx: ChatCompletionsCtx,
+  opts: {
+    key?: string;
+    conversationId?: string;
+    model: string;
+    session: { sessionId?: string; cwd: string };
+    messages: readonly any[];
+  },
+) {
+  if (!opts.key || !opts.conversationId || !opts.session.sessionId) return;
+  ctx.conversationSessions.recordPending({
+    key: opts.key,
+    conversationId: opts.conversationId,
+    model: opts.model,
+    cursorSessionId: opts.session.sessionId,
+    cwd: opts.session.cwd,
+    messages: opts.messages,
+  });
+}
+
+const CLIENT_TOOL_ROUTING_INSTRUCTION = [
+  "Tool execution is owned by the API client.",
+  "When a tool is needed, use only the caller-provided MCP tools attached to this ACP session and wait for their results.",
+  "Cursor built-in tools, configured MCP servers, skills, and subagents are not part of this request's tool path.",
+  "If no tool is needed, answer normally.",
+].join(" ");
+
+const CONTINUE_INTERRUPTED_SESSION_PROMPT = [
+  "Continue the interrupted request from this Cursor session.",
+  "Preserve work already completed in the session and continue from its current state.",
+  CLIENT_TOOL_ROUTING_INSTRUCTION,
+].join(" ");
+
+function structuredToolInstruction(instruction?: string): string {
+  return [CLIENT_TOOL_ROUTING_INSTRUCTION, instruction]
+    .filter(Boolean)
+    .join(" ");
+}
+
+type RecoveredToolCall = {
+  callId: string;
+  name: string;
+  arguments: string;
+  output: string;
+  isError: boolean;
+};
+
+function recoveredToolCalls(
+  messages: readonly any[],
+  outputs: readonly { callId: string; output: string; isError?: boolean }[],
+): RecoveredToolCall[] {
+  const callsById = new Map<
+    string,
+    Omit<RecoveredToolCall, "output" | "isError">
+  >();
+  for (const message of messages) {
+    if (message?.role !== "assistant" || !Array.isArray(message.tool_calls)) {
+      continue;
+    }
+    for (const value of message.tool_calls) {
+      const id = typeof value?.id === "string" ? value.id : "";
+      const fn = value?.function;
+      const name = typeof fn?.name === "string" ? fn.name : "";
+      if (!id || !name) continue;
+      if (callsById.has(id)) {
+        throw new Error(
+          `Duplicate assistant tool call id in recovery history: ${id}`,
+        );
+      }
+      callsById.set(id, {
+        callId: id,
+        name,
+        arguments:
+          typeof fn.arguments === "string"
+            ? fn.arguments
+            : JSON.stringify(fn.arguments ?? {}),
+      });
+    }
+  }
+  return outputs.map((output) => {
+    const call = callsById.get(output.callId);
+    if (!call) {
+      throw new Error(
+        `Recovered tool result has no matching assistant tool call: ${output.callId}`,
+      );
+    }
+    return {
+      ...call,
+      output: output.output,
+      isError: output.isError === true,
+    };
+  });
+}
+
+function annotateRecoveredToolMessages(
+  messages: readonly any[],
+  calls: readonly RecoveredToolCall[],
+): any[] {
+  const byId = new Map(calls.map((call) => [call.callId, call]));
+  return messages.map((message) => {
+    if (message?.role !== "tool" || typeof message.tool_call_id !== "string") {
+      return message;
+    }
+    const call = byId.get(message.tool_call_id);
+    if (!call) return message;
+    return {
+      ...message,
+      content: [
+        "Recovered external tool result (authoritative; do not execute this call again).",
+        `call_id: ${call.callId}`,
+        `name: ${call.name}`,
+        `arguments: ${call.arguments}`,
+        `is_error: ${call.isError}`,
+        "output:",
+        call.output,
+      ].join("\n"),
+    };
+  });
 }
 
 function chatToolResponse(opts: {
@@ -106,14 +269,7 @@ function chatToolResponse(opts: {
     choices: [
       {
         index: 0,
-        message: {
-          role: "assistant",
-          content: completionText || (calls ? null : ""),
-          ...(opts.result.reasoning
-            ? { reasoning_content: opts.result.reasoning }
-            : {}),
-          ...(calls ? { tool_calls: calls } : {}),
-        },
+        message: chatAssistantMessage(opts.result),
         finish_reason: calls ? "tool_calls" : "stop",
       },
     ],
@@ -138,26 +294,32 @@ async function writeStructuredChatTurn(opts: {
 }): Promise<ToolTurnResult> {
   if (!opts.stream) {
     const result = await opts.run();
-    json(
-      opts.res,
-      200,
-      chatToolResponse({
-        id: opts.id,
-        created: opts.created,
-        model: opts.model,
-        result,
-        promptLength: opts.promptLength,
-      }),
-    );
+    if (!opts.res.destroyed && !opts.res.writableEnded) {
+      json(
+        opts.res,
+        200,
+        chatToolResponse({
+          id: opts.id,
+          created: opts.created,
+          model: opts.model,
+          result,
+          promptLength: opts.promptLength,
+        }),
+      );
+    }
     return result;
   }
 
   writeSseHeaders(opts.res);
+  opts.res.on("error", () => {
+    /* The ACP turn may remain live for a Grok conversation retry. */
+  });
   const writeChunk = (
     delta: Record<string, unknown>,
     finishReason: string | null = null,
     usage?: Record<string, number>,
   ) => {
+    if (opts.res.destroyed || opts.res.writableEnded) return;
     opts.res.write(
       `data: ${JSON.stringify({
         id: opts.id,
@@ -214,8 +376,10 @@ async function writeStructuredChatTurn(opts: {
       total_tokens: promptTokens + completionTokens,
     },
   );
-  opts.res.write("data: [DONE]\n\n");
-  opts.res.end();
+  if (!opts.res.destroyed && !opts.res.writableEnded) {
+    opts.res.write("data: [DONE]\n\n");
+    opts.res.end();
+  }
   return result;
 }
 
@@ -234,7 +398,7 @@ export async function handleChatCompletions(
   let toolInstruction: string | undefined;
   let requireToolCall = false;
   let maxParallelToolCalls: number | undefined;
-  let submittedToolOutputs;
+  let submittedToolOutputs: ClientToolOutput[];
   try {
     const parsedTools = parseOpenAiFunctionTools(body.tools, body.functions);
     const choice = resolveToolChoice(
@@ -260,6 +424,7 @@ export async function handleChatCompletions(
     return;
   }
   const ownerKey = toolSessionOwnerKey(req, remoteAddress);
+  const grokConversationId = readHttpHeader(req.headers, "x-grok-conv-id");
   const requested = normalizeModelId(body.model);
   const model = resolveModel(requested, lastRequestedModelRef, config);
   const models = await getCachedCursorModels(config, modelCacheRef);
@@ -269,6 +434,9 @@ export async function handleChatCompletions(
     availableCursorIds: models.map((m) => m.id),
   });
   const cursorModel = decision.final;
+  const conversationKey = grokConversationId
+    ? ctx.conversationSessions.key(ownerKey, grokConversationId, cursorModel)
+    : undefined;
   rememberResolvedModel(cursorModel, lastRequestedModelRef);
   logModelResolution(config.verbose, decision);
   // When request is "default", use defaultModel for response display (dashboard) if set; else echo "default"
@@ -283,24 +451,33 @@ export async function handleChatCompletions(
   const created = Math.floor(Date.now() / 1000);
 
   const cleanMessages = sanitizeMessages(body.messages ?? []);
+  const requestFingerprint = conversationKey
+    ? ctx.conversationSessions.fingerprint(cleanMessages)
+    : undefined;
 
-  const structuredToolStart =
+  let recoveryReplay = false;
+  let structuredToolStart =
     config.useAcp &&
     selectedTools.length > 0 &&
     submittedToolOutputs.length === 0;
-  const toolsText = structuredToolStart
+  let toolsText = structuredToolStart
     ? undefined
     : body.tool_choice === "none"
       ? undefined
       : toolsToSystemText(body.tools, body.functions);
-  const messagesWithTools = [
-    ...(toolInstruction && structuredToolStart
-      ? [{ role: "system", content: toolInstruction }]
+  let messagesWithTools = [
+    ...(structuredToolStart
+      ? [
+          {
+            role: "system",
+            content: structuredToolInstruction(toolInstruction),
+          },
+        ]
       : []),
     ...(toolsText ? [{ role: "system", content: toolsText }] : []),
     ...cleanMessages,
   ];
-  const prompt = buildPromptFromMessages(messagesWithTools);
+  let prompt = buildPromptFromMessages(messagesWithTools);
 
   const trafficMessages: TrafficMessage[] = cleanMessages.map((m: any) => {
     const content =
@@ -321,13 +498,147 @@ export async function handleChatCompletions(
     !!body.stream,
   );
 
+  if (config.useAcp && structuredToolStart && conversationKey) {
+    const liveRecord = ctx.toolSessions.findByConversationKey(
+      "chat",
+      ownerKey,
+      conversationKey,
+    );
+    if (
+      liveRecord &&
+      liveRecord.requestFingerprint === requestFingerprint
+    ) {
+      const session = liveRecord.session;
+      if (session.sessionId) {
+        res.setHeader("X-Cursor-Proxy-Session-Id", session.sessionId);
+        res.setHeader("X-Cursor-Proxy-Session-Binding", "live-retry");
+      }
+      try {
+        const result = await writeStructuredChatTurn({
+          res,
+          stream: !!body.stream,
+          id,
+          created,
+          model: displayModel,
+          promptLength: 0,
+          run: (listener) => ctx.toolSessions.collect(liveRecord, listener),
+        });
+        recordConversationTurn(ctx, {
+          key: conversationKey,
+          conversationId: grokConversationId,
+          model: cursorModel,
+          session,
+          messages: cleanMessages,
+          result,
+        });
+        logTrafficResponse(
+          config.verbose,
+          model ?? cursorModel,
+          result.text,
+          !!body.stream,
+        );
+        if (session.closed || session.terminal) {
+          ctx.toolSessions.remove(liveRecord);
+        }
+      } catch (error) {
+        if (!res.headersSent) {
+          json(res, 500, {
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+              code: "tool_session_error",
+              type: "api_error",
+            },
+          });
+        }
+      }
+      return;
+    }
+    if (liveRecord) {
+      ctx.toolSessions.remove(liveRecord);
+      await liveRecord.session.close().catch(() => undefined);
+    }
+  }
+
   if (config.useAcp && submittedToolOutputs.length > 0) {
     const record = ctx.toolSessions.findByCallIds(
       "chat",
       ownerKey,
       submittedToolOutputs.map((output) => output.callId),
     );
-    if (!record) {
+    if (record) {
+      const configDir = record.configDir;
+      logAccountAssigned(configDir);
+      reportRequestStart(configDir);
+      const startedAt = Date.now();
+      const abortController = new AbortController();
+      abortOnClientDisconnect(res, abortController);
+      abortController.signal.addEventListener(
+        "abort",
+        () => void record.session.close(),
+        { once: true },
+      );
+      if (record.session.sessionId) {
+        res.setHeader("X-Cursor-Proxy-Session-Id", record.session.sessionId);
+        res.setHeader("X-Cursor-Proxy-Session-Binding", "live-tool");
+      }
+      try {
+        const result = await writeStructuredChatTurn({
+          res,
+          stream: !!body.stream,
+          id,
+          created,
+          model: displayModel,
+          promptLength: prompt.length,
+          run: (listener) =>
+            ctx.toolSessions.resume(record, submittedToolOutputs, listener),
+        });
+        recordConversationTurn(ctx, {
+          key: conversationKey,
+          conversationId: grokConversationId,
+          model: cursorModel,
+          session: record.session,
+          messages: cleanMessages,
+          result,
+        });
+        reportRequestSuccess(configDir, Date.now() - startedAt);
+        logTrafficResponse(
+          config.verbose,
+          model ?? cursorModel,
+          result.text,
+          !!body.stream,
+        );
+      } catch (error) {
+        reportRequestError(configDir, Date.now() - startedAt);
+        if (!res.headersSent) {
+          json(res, error instanceof ToolSessionError ? error.status : 500, {
+            error: {
+              message: error instanceof Error ? error.message : String(error),
+              code:
+                error instanceof ToolSessionError
+                  ? error.code
+                  : "tool_session_error",
+            },
+          });
+        } else if (!res.writableEnded) {
+          res.write(
+            `data: ${JSON.stringify({
+              error: {
+                message: error instanceof Error ? error.message : String(error),
+                code: "tool_session_error",
+              },
+            })}\n\n`,
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+      } finally {
+        reportRequestEnd(configDir);
+        logAccountStats(config.verbose, getAccountStats());
+      }
+      return;
+    }
+
+    if (!grokConversationId) {
       json(res, 409, {
         error: {
           message:
@@ -338,64 +649,62 @@ export async function handleChatCompletions(
       });
       return;
     }
-    const configDir = record.configDir;
-    logAccountAssigned(configDir);
-    reportRequestStart(configDir);
-    const startedAt = Date.now();
-    const abortController = new AbortController();
-    abortOnClientDisconnect(res, abortController);
-    abortController.signal.addEventListener(
-      "abort",
-      () => void record.session.close(),
-      { once: true },
-    );
+    let recoveredCalls: RecoveredToolCall[];
     try {
-      const result = await writeStructuredChatTurn({
-        res,
-        stream: !!body.stream,
-        id,
-        created,
-        model: displayModel,
-        promptLength: prompt.length,
-        run: (listener) =>
-          ctx.toolSessions.resume(record, submittedToolOutputs, listener),
-      });
-      reportRequestSuccess(configDir, Date.now() - startedAt);
-      logTrafficResponse(
-        config.verbose,
-        model ?? cursorModel,
-        result.text,
-        !!body.stream,
-      );
+      recoveredCalls = recoveredToolCalls(cleanMessages, submittedToolOutputs);
     } catch (error) {
-      reportRequestError(configDir, Date.now() - startedAt);
-      if (!res.headersSent) {
-        json(res, error instanceof ToolSessionError ? error.status : 500, {
-          error: {
-            message: error instanceof Error ? error.message : String(error),
-            code:
-              error instanceof ToolSessionError
-                ? error.code
-                : "tool_session_error",
-          },
-        });
-      } else if (!res.writableEnded) {
-        res.write(
-          `data: ${JSON.stringify({
-            error: {
-              message: error instanceof Error ? error.message : String(error),
-              code: "tool_session_error",
-            },
-          })}\n\n`,
-        );
-        res.write("data: [DONE]\n\n");
-        res.end();
-      }
-    } finally {
-      reportRequestEnd(configDir);
-      logAccountStats(config.verbose, getAccountStats());
+      json(res, 409, {
+        error: {
+          message: error instanceof Error ? error.message : String(error),
+          code: "tool_session_recovery_invalid",
+          type: "invalid_request_error",
+        },
+      });
+      return;
     }
-    return;
+    structuredToolStart = selectedTools.length > 0;
+    requireToolCall = false;
+    toolInstruction = undefined;
+    toolsText = structuredToolStart
+      ? undefined
+      : body.tool_choice === "none"
+        ? undefined
+        : toolsToSystemText(body.tools, body.functions);
+    const recoveredMessages = annotateRecoveredToolMessages(
+      cleanMessages,
+      recoveredCalls,
+    );
+    messagesWithTools = [
+      {
+        role: "system",
+        content: [
+          "A prior Cursor ACP session ended while Grok Build was waiting for external tool results.",
+          "The recovered trailing tool results in this conversation are authoritative.",
+          "Do not execute those recovered calls again. Continue from their results.",
+        ].join(" "),
+      },
+      ...(structuredToolStart
+        ? [
+            {
+              role: "system",
+              content: structuredToolInstruction(),
+            },
+          ]
+        : []),
+      ...(toolsText ? [{ role: "system", content: toolsText }] : []),
+      ...recoveredMessages,
+    ];
+    prompt = buildPromptFromMessages(messagesWithTools);
+    submittedToolOutputs = [];
+    recoveryReplay = true;
+    if (conversationKey) ctx.conversationSessions.invalidate(conversationKey);
+    res.setHeader("X-Cursor-Proxy-Tool-Recovery", "replay");
+    console.warn(
+      "[cursor-api-proxy] replaying expired tool session for Grok conversation %s (%d result%s)",
+      grokConversationId,
+      recoveredCalls.length,
+      recoveredCalls.length === 1 ? "" : "s",
+    );
   }
 
   let mode: CursorExecutionMode;
@@ -439,6 +748,29 @@ export async function handleChatCompletions(
         contextExtra: config.contextExtra,
       })}${BRIDGE_AGENT_PROMPT_SEPARATOR}${prompt}`
     : prompt;
+
+  let sessionPrompt = agentPrompt;
+  let resumeSessionId: string | undefined;
+  if (structuredToolStart && conversationKey && !recoveryReplay) {
+    const binding = ctx.conversationSessions.find(conversationKey);
+    if (binding && binding.cwd === workspaceDir) {
+      const deltaMessages = ctx.conversationSessions.delta(
+        binding,
+        cleanMessages,
+      );
+      if (deltaMessages) {
+        sessionPrompt =
+          deltaMessages.length > 0
+            ? buildPromptFromMessages(deltaMessages)
+            : CONTINUE_INTERRUPTED_SESSION_PROMPT;
+        resumeSessionId = binding.cursorSessionId;
+      } else {
+        ctx.conversationSessions.invalidate(conversationKey);
+      }
+    } else if (binding) {
+      ctx.conversationSessions.invalidate(conversationKey);
+    }
+  }
 
   const fixedArgs = buildAgentFixedArgs(
     config,
@@ -486,6 +818,7 @@ export async function handleChatCompletions(
     const startedAt = Date.now();
     const abortController = new AbortController();
     abortOnClientDisconnect(res, abortController);
+    const preserveForConversation = Boolean(conversationKey);
     let record: ToolSessionRecord | undefined;
     try {
       const session = await startAgentToolSession({
@@ -493,35 +826,65 @@ export async function handleChatCompletions(
         workspaceDir,
         effectiveChatOnly,
         cmdArgs,
-        prompt: agentPrompt,
+        prompt: sessionPrompt,
+        resumeSessionId,
+        fallbackPrompt: agentPrompt,
         tools: selectedTools,
         tempDir,
         configDir,
-        signal: abortController.signal,
+        signal: preserveForConversation ? undefined : abortController.signal,
         modelDisplayName: modelCatalogName,
         requireToolCall,
         maxParallelToolCalls,
       });
+      if (session.sessionId) {
+        res.setHeader("X-Cursor-Proxy-Session-Id", session.sessionId);
+        res.setHeader(
+          "X-Cursor-Proxy-Session-Binding",
+          recoveryReplay ? "replay" : session.resumed ? "load" : "new",
+        );
+      }
       record = ctx.toolSessions.createRecord({
         api: "chat",
         ownerKey,
         model: displayModel ?? cursorModel,
         configDir,
+        conversationKey,
+        requestFingerprint,
         session,
       });
-      abortController.signal.addEventListener(
-        "abort",
-        () => void session.close(),
-        { once: true },
-      );
+      recordPendingConversation(ctx, {
+        key: conversationKey,
+        conversationId: grokConversationId,
+        model: cursorModel,
+        session,
+        messages: cleanMessages,
+      });
+      if (!preserveForConversation) {
+        abortController.signal.addEventListener(
+          "abort",
+          () => void session.close(),
+          { once: true },
+        );
+      }
       const result = await writeStructuredChatTurn({
         res,
         stream: !!body.stream,
         id,
         created,
         model: displayModel,
-        promptLength: agentPrompt.length,
+        promptLength: session.resumed
+          ? sessionPrompt.length
+          : agentPrompt.length,
         run: (listener) => ctx.toolSessions.collect(record!, listener),
+      });
+      recordConversationTurn(ctx, {
+        key: conversationKey,
+        conversationId: grokConversationId,
+        model: cursorModel,
+        session,
+        messages: cleanMessages,
+        result,
       });
       reportRequestSuccess(configDir, Date.now() - startedAt);
       if (

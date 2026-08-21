@@ -14,6 +14,7 @@ import type {
 } from "./tool-types.js";
 
 const TOOL_BATCH_IDLE_MS = 50;
+const ACP_CANCEL_GRACE_MS = 250;
 
 export type ToolTurnEvent =
   | { type: "text"; text: string }
@@ -45,6 +46,8 @@ export type AcpToolSessionOptions = {
   rawDebug?: boolean;
   signal?: AbortSignal;
   modelCandidates?: string[];
+  resumeSessionId?: string;
+  fallbackPrompt?: string;
   strictModel?: boolean;
   tools: readonly ClientToolDefinition[];
   requireToolCall?: boolean;
@@ -77,6 +80,8 @@ export class AcpToolSession {
   #ttl?: ReturnType<typeof setTimeout>;
   #closed = false;
   #terminal = false;
+  #resumed = false;
+  #abortHandler?: () => void;
 
   constructor(opts: AcpToolSessionOptions) {
     this.#opts = opts;
@@ -84,15 +89,21 @@ export class AcpToolSession {
   }
 
   async start(prompt: string): Promise<void> {
+    if (this.#opts.signal?.aborted) {
+      throw new Error("ACP tool session aborted before start");
+    }
     await this.bridge.start();
     try {
+      this.#abortHandler = () => void this.close();
+      this.#opts.signal?.addEventListener("abort", this.#abortHandler, {
+        once: true,
+      });
       const connectionOptions: AcpConnectionOptions = {
         cwd: this.#opts.cwd,
         env: this.#opts.env,
         requestTimeoutMs: this.#opts.timeoutMs,
         spawnOptions: this.#opts.spawnOptions,
         rawDebug: this.#opts.rawDebug,
-        signal: this.#opts.signal,
         onAgentTextChunk: (text) => {
           this.#text += text;
           this.#listener?.({ type: "text", text });
@@ -123,15 +134,47 @@ export class AcpToolSession {
       if (!this.#opts.skipAuthenticate) {
         await this.#connection.authenticate();
       }
-      const session = await this.#connection.newSession(this.#opts.cwd, [
-        this.bridge.mcpServer,
-      ]);
-      this.#sessionId = session.sessionId;
-      if (!this.#sessionId) throw new Error("ACP session/new returned no sessionId");
-      await this.#setModel(session);
+      let session: AcpSessionResult;
+      let promptToSend = prompt;
+      if (this.#opts.resumeSessionId) {
+        try {
+          session = await this.#connection.loadSession(
+            this.#opts.resumeSessionId,
+            this.#opts.cwd,
+            [this.bridge.mcpServer],
+          );
+          this.#sessionId = this.#opts.resumeSessionId;
+          this.#resumed = true;
+          // session/load replays history as session/update notifications. That
+          // replay belongs to the UI, not the new completion response.
+          this.#text = "";
+          this.#reasoning = "";
+          this.#toolUpdates.clear();
+        } catch (error) {
+          console.warn(
+            "[cursor-api-proxy] Cursor session/load failed for %s; replaying full Grok history in a new session: %s",
+            this.#opts.resumeSessionId,
+            error instanceof Error ? error.message : String(error),
+          );
+          session = await this.#connection.newSession(this.#opts.cwd, [
+            this.bridge.mcpServer,
+          ]);
+          this.#sessionId = session.sessionId;
+          promptToSend = this.#opts.fallbackPrompt ?? prompt;
+        }
+      } else {
+        session = await this.#connection.newSession(this.#opts.cwd, [
+          this.bridge.mcpServer,
+        ]);
+        this.#sessionId = session.sessionId;
+      }
+      if (!this.#sessionId) {
+        throw new Error("ACP session setup returned no sessionId");
+      }
+      if (!this.#resumed) await this.#setModel(session);
       this.#armTtl();
       this.#promptDone = this.#connection
-        .prompt(this.#sessionId, prompt, 0)
+        .prompt(this.#sessionId, promptToSend, 0)
         .then(() => ({ ok: true }) as const)
         .catch((error: unknown) => ({
           ok: false as const,
@@ -145,6 +188,18 @@ export class AcpToolSession {
 
   get terminal(): boolean {
     return this.#terminal;
+  }
+
+  get sessionId(): string | undefined {
+    return this.#sessionId;
+  }
+
+  get cwd(): string {
+    return this.#opts.cwd;
+  }
+
+  get resumed(): boolean {
+    return this.#resumed;
   }
 
   get closed(): boolean {
@@ -231,13 +286,25 @@ export class AcpToolSession {
   async close(): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    if (this.#abortHandler) {
+      this.#opts.signal?.removeEventListener("abort", this.#abortHandler);
+      this.#abortHandler = undefined;
+    }
     if (this.#ttl) clearTimeout(this.#ttl);
     this.#listener = undefined;
     this.bridge.rejectAll(new Error("ACP tool session closed"));
     if (this.#connection && this.#sessionId) {
       await this.#connection.cancelSession(this.#sessionId).catch(() => undefined);
+      if (this.#promptDone) {
+        await Promise.race([
+          this.#promptDone.then(() => undefined),
+          new Promise<void>((resolve) =>
+            setTimeout(resolve, ACP_CANCEL_GRACE_MS),
+          ),
+        ]);
+      }
     }
-    await this.#connection?.close("SIGKILL").catch(() => undefined);
+    await this.#connection?.close("SIGTERM").catch(() => undefined);
     await this.bridge.close().catch(() => undefined);
     await this.#opts.onClose?.();
   }

@@ -141,6 +141,10 @@ export function extractAcpUpdateText(
   return "";
 }
 
+function isBenignClosedWritableIterable(text: string): boolean {
+  return text.trim() === "Error: RetriableError: WritableIterable is closed";
+}
+
 /**
  * Handle ACP server→client notifications (session/update chunks, permissions, cursor/*).
  * Returns true if the message was consumed as a notification.
@@ -164,7 +168,11 @@ function handleAcpNotification(
     const content = update?.content;
     const text = extractAcpUpdateText(content);
     const sessionUpdate = update?.sessionUpdate;
-    if (sessionUpdate === "agent_message_chunk" && text) {
+    if (
+      sessionUpdate === "agent_message_chunk" &&
+      text &&
+      !isBenignClosedWritableIterable(text)
+    ) {
       opts.onAgentTextChunk?.(text);
     } else if (sessionUpdate === "agent_thought_chunk" && text) {
       opts.onAgentThoughtChunk?.(text);

@@ -148,6 +148,10 @@ export function extractAcpContentText(content: unknown): string {
     .join("");
 }
 
+function isBenignClosedWritableIterable(text: string): boolean {
+  return text.trim() === "Error: RetriableError: WritableIterable is closed";
+}
+
 function selectedOption(
   params: AcpPermissionParams,
   preferredKind: string,
@@ -262,6 +266,20 @@ export class AcpConnection {
     debugAcp("ACP step: session/new");
     return (await this.request("session/new", {
       cwd,
+      mcpServers,
+    })) as AcpSessionResult;
+  }
+
+  async loadSession(
+    sessionId: string,
+    cwd: string,
+    mcpServers: readonly AcpMcpServer[],
+  ): Promise<AcpSessionResult> {
+    debugAcp("ACP step: session/load");
+    return (await this.request("session/load", {
+      sessionId,
+      cwd,
+      // Cursor 2026.08 requires this field even though ACP v1 marks it optional.
       mcpServers,
     })) as AcpSessionResult;
   }
@@ -388,7 +406,11 @@ export class AcpConnection {
       this.#opts.onSessionUpdate?.(update);
       const type = update.sessionUpdate;
       const text = extractAcpContentText(update.content);
-      if (type === "agent_message_chunk" && text) {
+      if (
+        type === "agent_message_chunk" &&
+        text &&
+        !isBenignClosedWritableIterable(text)
+      ) {
         this.#opts.onAgentTextChunk?.(text);
       } else if (type === "agent_thought_chunk" && text) {
         this.#opts.onAgentThoughtChunk?.(text);
