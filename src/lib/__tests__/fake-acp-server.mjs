@@ -292,14 +292,77 @@ rl.on("line", (line) => {
     send({ id: msg.id, result: sessionNewResult() });
     return;
   }
+  if (msg.method === "session/load") {
+    mcpServers = msg.params?.mcpServers ?? [];
+    process.stderr.write(
+      `__FAKE_ACP_LOAD__:${JSON.stringify(msg.params)}\n`,
+    );
+    if (scenario === "fail_load") {
+      send({ id: msg.id, error: { code: -32603, message: "load failed" } });
+      return;
+    }
+    update("agent_message_chunk", {
+      content: { text: "REPLAYED_HISTORY" },
+    });
+    const result = sessionNewResult();
+    delete result.sessionId;
+    send({ id: msg.id, result });
+    return;
+  }
   if (msg.method === "session/set_config_option") {
     send({ id: msg.id, result: {} });
     return;
   }
   if (msg.method === "session/prompt") {
+    process.stderr.write(
+      `__FAKE_ACP_PROMPT__:${JSON.stringify(msg.params)}\n`,
+    );
     if (scenario === "process_exit") {
       setTimeout(() => process.exit(7), 10);
       return;
+    }
+    if (scenario === "compaction") {
+      const text = msg.params?.prompt?.[0]?.text ?? "";
+      if (mcpServers.length !== 0) {
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "compaction received MCP tools" },
+        });
+        return;
+      }
+      if (!text.includes("context-compaction request, not a coding task")) {
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "missing compaction isolation" },
+        });
+        return;
+      }
+      update("agent_message_chunk", {
+        content: {
+          text: `<summary>${"Faithful compacted context. ".repeat(4)}</summary>`,
+        },
+      });
+      send({ id: msg.id, result: {} });
+      return;
+    }
+    if (scenario === "compaction_tool_call") {
+      update("tool_call", {
+        toolCallId: "forbidden-tool",
+        title: "Run shell command",
+        kind: "execute",
+        status: "pending",
+      });
+      return;
+    }
+    if (scenario === "tool_require_routing") {
+      const text = msg.params?.prompt?.[0]?.text ?? "";
+      if (!text.includes("use only the caller-provided MCP tools")) {
+        send({
+          id: msg.id,
+          error: { code: -32603, message: "missing client tool routing" },
+        });
+        return;
+      }
     }
     const operation = isToolScenario()
       ? runToolPrompt()
@@ -314,6 +377,13 @@ rl.on("line", (line) => {
             update("agent_message_chunk", {
               content: { text: "Hello from fake ACP" },
             });
+            if (scenario === "writable_noise") {
+              update("agent_message_chunk", {
+                content: {
+                  text: "\n\nError: RetriableError: WritableIterable is closed",
+                },
+              });
+            }
           });
     operation.then(
       () => send({ id: msg.id, result: {} }),

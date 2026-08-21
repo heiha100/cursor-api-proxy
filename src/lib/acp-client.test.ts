@@ -106,6 +106,17 @@ describe("runAcpSync", () => {
     expect(result.reasoning).toBe("SECRET_THOUGHT");
   });
 
+  it("drops Cursor WritableIterable shutdown noise", async () => {
+    const result = await runAcpSync(node, [fakeServerPath], "test prompt", {
+      cwd,
+      timeoutMs: 5000,
+      skipAuthenticate: true,
+      env: { FAKE_ACP_SCENARIO: "writable_noise" },
+    });
+    expect(result.code).toBe(0);
+    expect(result.stdout).toBe("Hello from fake ACP");
+  });
+
   it("skips authenticate when skipAuthenticate is true", async () => {
     const resultPromise = runAcpSync(node, [fakeServerPath], "test", {
       cwd,

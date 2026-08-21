@@ -16,6 +16,7 @@ import {
 import { extractBearerToken, json, readBody } from "./http.js";
 import { appendSessionLine, logIncoming } from "./request-log.js";
 import type { ToolSessionRegistry } from "./tool-session-registry.js";
+import type { ConversationSessionRegistry } from "./conversation-session-registry.js";
 
 export type BridgeServerOptions = {
   version: string;
@@ -24,6 +25,7 @@ export type BridgeServerOptions = {
 
 export type BridgeRequestRuntime = {
   toolSessions: ToolSessionRegistry;
+  conversationSessions: ConversationSessionRegistry;
 };
 
 export function createRequestListener(
@@ -110,6 +112,7 @@ export function createRequestListener(
             lastRequestedModelRef,
             modelCacheRef,
             toolSessions: runtime.toolSessions,
+            conversationSessions: runtime.conversationSessions,
           },
           raw,
           method,

@@ -1,4 +1,6 @@
 import * as http from "node:http";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
@@ -19,8 +21,14 @@ const fakeServerPath = join(
   "fake-acp-server.mjs",
 );
 const servers: http.Server[] = [];
+const tempDirs: string[] = [];
 
-function config(scenario = "tool_call"): BridgeConfig {
+function config(
+  scenario = "tool_call",
+  overrides: Partial<BridgeConfig> = {},
+): BridgeConfig {
+  const tempDir = fs.mkdtempSync(join(os.tmpdir(), "cursor-proxy-tools-"));
+  tempDirs.push(tempDir);
   return {
     agentBin: "agent",
     acpCommand: process.execPath,
@@ -35,7 +43,7 @@ function config(scenario = "tool_call"): BridgeConfig {
     strictModel: true,
     workspace: process.cwd(),
     timeoutMs: 10_000,
-    sessionsLogPath: "/tmp/cursor-api-proxy-tool-test.log",
+    sessionsLogPath: join(tempDir, "sessions.log"),
     chatOnlyWorkspace: true,
     chatOnlyWorkspaceExplicit: false,
     verbose: false,
@@ -49,13 +57,17 @@ function config(scenario = "tool_call"): BridgeConfig {
     winCmdlineMax: 30_000,
     contextPreamble: false,
     bridgePackageVersion: "0.0.0-test",
+    ...overrides,
   };
 }
 
-async function start(scenario = "tool_call") {
+async function start(
+  scenario = "tool_call",
+  overrides: Partial<BridgeConfig> = {},
+) {
   const [server] = startBridgeServer({
     version: "test",
-    config: config(scenario),
+    config: config(scenario, overrides),
   });
   servers.push(server as http.Server);
   await new Promise<void>((resolve) => server.once("listening", resolve));
@@ -78,6 +90,7 @@ async function post(
   return {
     status: response.status,
     text: await response.text(),
+    headers: response.headers,
   };
 }
 
@@ -88,6 +101,12 @@ function sseData(text: string): any[] {
     .map((line) => JSON.parse(line.slice(6)));
 }
 
+const grokCompactionPrompt = [
+  "Your task is to produce a faithful, concise summary of the conversation so far.",
+  "Output the final summary inside a single <summary>...</summary> block.",
+  "IMPORTANT: Do NOT call or use any tools.",
+].join("\n");
+
 afterEach(async () => {
   await Promise.all(
     servers.splice(0).map(
@@ -95,6 +114,9 @@ afterEach(async () => {
         new Promise<void>((resolve) => server.close(() => resolve())),
     ),
   );
+  for (const dir of tempDirs.splice(0)) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 describe.each([false, true])("ACP tool APIs stream=%s", (stream) => {
@@ -292,6 +314,214 @@ describe("ACP tool session errors", () => {
     expect(JSON.parse(response.text).error.code).toBe("tool_session_expired");
   });
 
+  it("replays a matched Grok tool result when the live ACP session is gone", async () => {
+    const base = await start("default");
+    const response = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        messages: [
+          { role: "user", content: "Use weather" },
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_recovered",
+                type: "function",
+                function: { name: "weather", arguments: '{"city":"Paris"}' },
+              },
+            ],
+          },
+          {
+            role: "tool",
+            tool_call_id: "call_recovered",
+            content: "sunny",
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "weather",
+              parameters: { type: "object", properties: {} },
+            },
+          },
+        ],
+      },
+      { "x-grok-conv-id": "grok-recovery" },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cursor-proxy-tool-recovery")).toBe(
+      "replay",
+    );
+    expect(response.headers.get("x-cursor-proxy-session-binding")).toBe(
+      "replay",
+    );
+  });
+
+  it("rejects a Grok recovery result without a matching assistant call", async () => {
+    const base = await start("default");
+    const response = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        messages: [
+          {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_expected",
+                type: "function",
+                function: { name: "weather", arguments: "{}" },
+              },
+            ],
+          },
+          {
+            role: "tool",
+            tool_call_id: "call_mismatch",
+            content: "sunny",
+          },
+        ],
+        tools: [
+          {
+            type: "function",
+            function: {
+              name: "weather",
+              parameters: { type: "object", properties: {} },
+            },
+          },
+        ],
+      },
+      { "x-grok-conv-id": "grok-invalid-recovery" },
+    );
+
+    expect(response.status).toBe(409);
+    expect(JSON.parse(response.text).error.code).toBe(
+      "tool_session_recovery_invalid",
+    );
+  });
+
+  it("binds growing Grok history to the same Cursor ACP session", async () => {
+    const base = await start("default", { chatOnlyWorkspace: false });
+    const tools = [
+      {
+        type: "function",
+        function: {
+          name: "weather",
+          parameters: { type: "object", properties: {} },
+        },
+      },
+    ];
+    const first = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        messages: [{ role: "user", content: "Turn one" }],
+        tools,
+      },
+      { "x-grok-conv-id": "grok-binding" },
+    );
+    const firstPayload = JSON.parse(first.text);
+    const second = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        messages: [
+          { role: "user", content: "Turn one" },
+          firstPayload.choices[0].message,
+          { role: "user", content: "Turn two" },
+        ],
+        tools,
+      },
+      { "x-grok-conv-id": "grok-binding" },
+    );
+
+    expect(first.status).toBe(200);
+    expect(second.status).toBe(200);
+    expect(first.headers.get("x-cursor-proxy-session-binding")).toBe("new");
+    expect(second.headers.get("x-cursor-proxy-session-binding")).toBe("load");
+    expect(second.headers.get("x-cursor-proxy-session-id")).toBe(
+      first.headers.get("x-cursor-proxy-session-id"),
+    );
+    expect(JSON.parse(second.text).usage.prompt_tokens).toBeLessThan(
+      firstPayload.usage.prompt_tokens,
+    );
+  });
+
+  it("routes structured tool execution through caller-provided MCP tools", async () => {
+    const base = await start("tool_require_routing");
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: "Check the weather" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "weather",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    });
+
+    expect(response.status).toBe(200);
+    expect(JSON.parse(response.text).choices[0].finish_reason).toBe(
+      "tool_calls",
+    );
+  });
+
+  it("resumes a provisional binding after the client disconnects", async () => {
+    const base = await start("tool_delay", { chatOnlyWorkspace: false });
+    const body = {
+      model: "gpt-4",
+      stream: true,
+      messages: [{ role: "user", content: "Long first turn" }],
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "weather",
+            parameters: { type: "object", properties: {} },
+          },
+        },
+      ],
+    };
+    const first = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-grok-conv-id": "grok-interrupted-binding",
+      },
+      body: JSON.stringify(body),
+    });
+    const firstSessionId = first.headers.get("x-cursor-proxy-session-id");
+    expect(first.headers.get("x-cursor-proxy-session-binding")).toBe("new");
+    await first.body?.cancel();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const second = await post(
+      base,
+      "/v1/chat/completions",
+      { ...body, stream: false },
+      { "x-grok-conv-id": "grok-interrupted-binding" },
+    );
+
+    expect(second.status).toBe(200);
+    expect(second.headers.get("x-cursor-proxy-session-binding")).toBe(
+      "live-retry",
+    );
+    expect(second.headers.get("x-cursor-proxy-session-id")).toBe(
+      firstSessionId,
+    );
+  });
+
   it("supports partial parallel results", async () => {
     const base = await start("tool_parallel");
     const initial = await post(base, "/v1/chat/completions", {
@@ -457,5 +687,99 @@ describe("ACP tool session errors", () => {
     });
     expect(noStore.status).toBe(400);
     expect(JSON.parse(noStore.text).error.code).toBe("invalid_store");
+  });
+});
+
+describe("Grok compaction isolation", () => {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "run_terminal_command",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+  ];
+
+  it("drops tools, skips session binding, and returns validated summary SSE", async () => {
+    const base = await start("compaction", {
+      chatOnlyWorkspace: false,
+      compactionTimeoutMs: 1_000,
+    });
+    const response = await post(
+      base,
+      "/v1/chat/completions",
+      {
+        model: "gpt-4",
+        stream: true,
+        messages: [
+          { role: "user", content: "Do development work" },
+          { role: "user", content: grokCompactionPrompt },
+        ],
+        tools: [...tools, { type: "web_search" }],
+      },
+      { "x-grok-conv-id": "grok-compaction-isolated" },
+    );
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cursor-proxy-request-kind")).toBe(
+      "compaction",
+    );
+    expect(response.headers.get("x-cursor-proxy-session-id")).toBeNull();
+    expect(response.headers.get("x-cursor-proxy-session-binding")).toBeNull();
+    const chunks = sseData(response.text);
+    expect(
+      chunks.some((chunk) =>
+        String(chunk.choices?.[0]?.delta?.content ?? "").startsWith(
+          "<summary>",
+        ),
+      ),
+    ).toBe(true);
+    expect(chunks.at(-1)?.choices?.[0]?.finish_reason).toBe("stop");
+  });
+
+  it("fails fast when Cursor attempts a tool during compaction", async () => {
+    const base = await start("compaction_tool_call", {
+      compactionTimeoutMs: 1_000,
+    });
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: grokCompactionPrompt }],
+      tools,
+    });
+
+    expect(response.status).toBe(422);
+    expect(JSON.parse(response.text).error.code).toBe(
+      "compaction_tool_violation",
+    );
+  });
+
+  it("rejects invalid summary output", async () => {
+    const base = await start("default", { compactionTimeoutMs: 1_000 });
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: grokCompactionPrompt }],
+      tools,
+    });
+
+    expect(response.status).toBe(502);
+    expect(JSON.parse(response.text).error.code).toBe(
+      "compaction_invalid_output",
+    );
+  });
+
+  it("keeps ordinary user summaries on the normal tool path", async () => {
+    const base = await start("tool_call");
+    const response = await post(base, "/v1/chat/completions", {
+      model: "gpt-4",
+      messages: [{ role: "user", content: "Summarize this source file" }],
+      tools,
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-cursor-proxy-request-kind")).toBeNull();
+    expect(JSON.parse(response.text).choices[0].finish_reason).toBe(
+      "tool_calls",
+    );
   });
 });

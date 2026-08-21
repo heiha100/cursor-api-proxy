@@ -58,6 +58,7 @@ describe("loadEnvConfig", () => {
         CURSOR_BRIDGE_APPROVE_MCPS: "on",
         CURSOR_BRIDGE_STRICT_MODEL: "off",
         CURSOR_BRIDGE_TIMEOUT_MS: "60000",
+        CURSOR_BRIDGE_COMPACTION_TIMEOUT_MS: "45000",
         CURSOR_BRIDGE_DEFAULT_MODEL: "org/claude-3-opus",
       },
     });
@@ -66,6 +67,7 @@ describe("loadEnvConfig", () => {
     expect(loaded.approveMcps).toBe(true);
     expect(loaded.strictModel).toBe(false);
     expect(loaded.timeoutMs).toBe(60000);
+    expect(loaded.compactionTimeoutMs).toBe(45000);
     expect(loaded.defaultModel).toBe("claude-3-opus");
   });
 

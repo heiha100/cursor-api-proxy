@@ -154,6 +154,48 @@ describe("AcpToolSession", () => {
     );
   });
 
+  it("drops Cursor WritableIterable shutdown noise in tool sessions", async () => {
+    const session = createSession("writable_noise");
+    await session.start("Hello");
+    const result = await session.collect();
+    expect(result.status).toBe("completed");
+    expect(result.text).toBe("Hello from fake ACP");
+  });
+
+  it("loads an existing Cursor session and excludes replayed history", async () => {
+    const session = createSession("load_session", undefined, {
+      resumeSessionId: "persisted-session",
+      fallbackPrompt: "full history",
+    });
+    await session.start("delta only");
+    const result = await session.collect();
+    expect(result.status).toBe("completed");
+    expect(result.text).toBe("Hello from fake ACP");
+    expect(session.sessionId).toBe("persisted-session");
+    expect(session.resumed).toBe(true);
+    expect(result.status === "completed" && result.stderr).toContain(
+      '"sessionId":"persisted-session"',
+    );
+    expect(result.status === "completed" && result.stderr).toContain(
+      '"text":"delta only"',
+    );
+  });
+
+  it("falls back to a new session with full history when load fails", async () => {
+    const session = createSession("fail_load", undefined, {
+      resumeSessionId: "missing-session",
+      fallbackPrompt: "full history",
+    });
+    await session.start("delta only");
+    const result = await session.collect();
+    expect(result.status).toBe("completed");
+    expect(session.sessionId).toBe("sess-1");
+    expect(session.resumed).toBe(false);
+    expect(result.status === "completed" && result.stderr).toContain(
+      '"text":"full history"',
+    );
+  });
+
   it("expires parked tool turns after the configured TTL", async () => {
     const session = createSession("tool_call", undefined, {
       timeoutMs: 100,

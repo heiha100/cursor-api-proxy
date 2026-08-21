@@ -1,12 +1,14 @@
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
+import * as path from "node:path";
 
 import type { BridgeConfig } from "./config.js";
 import { createRequestListener } from "./request-listener.js";
 import { initAccountPool } from "./account-pool.js";
 import { killAllChildProcesses } from "./process.js";
 import { ToolSessionRegistry } from "./tool-session-registry.js";
+import { ConversationSessionRegistry } from "./conversation-session-registry.js";
 
 function acpLauncherLabel(acpArgs: string[]): string {
   const first = acpArgs[0];
@@ -106,7 +108,13 @@ function startSingleServer(
   const { config } = opts;
 
   const toolSessions = new ToolSessionRegistry();
-  const requestListener = createRequestListener(opts, { toolSessions });
+  const conversationSessions = new ConversationSessionRegistry(
+    path.join(path.dirname(config.sessionsLogPath), "conversation-sessions.json"),
+  );
+  const requestListener = createRequestListener(opts, {
+    toolSessions,
+    conversationSessions,
+  });
 
   const useTls = Boolean(config.tlsCertPath && config.tlsKeyPath);
   let server: http.Server | https.Server;

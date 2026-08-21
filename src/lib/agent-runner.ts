@@ -89,6 +89,7 @@ export function runAgentSync(
   configDir?: string,
   signal?: AbortSignal,
   modelDisplayName?: string,
+  rejectToolCalls = false,
 ): Promise<AgentRunResult> {
   if (config.useAcp && typeof stdinPrompt === "string") {
     const invocation = acpInvocation(
@@ -110,6 +111,7 @@ export function runAgentSync(
       skipAuthenticate: config.acpSkipAuthenticate,
       rawDebug: config.acpRawDebug,
       signal,
+      rejectToolCalls,
     }).then((out) => {
       cacheTokenForAccount(configDir);
       if (tempDir) {
@@ -229,6 +231,8 @@ export async function startAgentToolSession(opts: {
   effectiveChatOnly: boolean;
   cmdArgs: string[];
   prompt: string;
+  resumeSessionId?: string;
+  fallbackPrompt?: string;
   tools: readonly ClientToolDefinition[];
   tempDir?: string;
   configDir?: string;
@@ -274,6 +278,8 @@ export async function startAgentToolSession(opts: {
       invocation.model,
       opts.modelDisplayName,
     ].filter((value): value is string => Boolean(value)),
+    resumeSessionId: opts.resumeSessionId,
+    fallbackPrompt: opts.fallbackPrompt,
     strictModel: opts.config.strictModel,
     tools: opts.tools,
     requireToolCall: opts.requireToolCall,

@@ -29,6 +29,7 @@ export type LoadedEnv = {
   strictModel: boolean;
   workspace: string;
   timeoutMs: number;
+  compactionTimeoutMs: number;
   tlsCertPath?: string;
   tlsKeyPath?: string;
   sessionsLogPath: string;
@@ -407,6 +408,11 @@ export function loadEnvConfig(opts: EnvOptions = {}): LoadedEnv {
       resolveAbsolutePath(envString(env, ["CURSOR_BRIDGE_WORKSPACE"]), cwd) ??
       cwd,
     timeoutMs: envNumber(env, ["CURSOR_BRIDGE_TIMEOUT_MS"], 300_000),
+    compactionTimeoutMs: envNumber(
+      env,
+      ["CURSOR_BRIDGE_COMPACTION_TIMEOUT_MS"],
+      90_000,
+    ),
     tlsCertPath: resolveAbsolutePath(
       envString(env, ["CURSOR_BRIDGE_TLS_CERT"]),
       cwd,

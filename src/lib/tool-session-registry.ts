@@ -12,6 +12,7 @@ import type { ClientToolOutput } from "./tool-types.js";
 export type ToolApi = "chat" | "responses" | "anthropic";
 const MAX_GLOBAL_TOOL_SESSIONS = 64;
 const MAX_OWNER_TOOL_SESSIONS = 8;
+const COMPLETED_REPLAY_TTL_MS = 5 * 60 * 1_000;
 
 class Mutex {
   #tail = Promise.resolve();
@@ -40,6 +41,9 @@ export type ToolSessionRecord = {
   session: AcpToolSession;
   mutex: Mutex;
   responseIds: Set<string>;
+  conversationKey?: string;
+  requestFingerprint?: string;
+  initialResult?: Promise<ToolTurnResult>;
   createdAt: number;
   lastUsed: number;
 };
@@ -74,6 +78,8 @@ export class ToolSessionRegistry {
     ownerKey: string;
     model: string;
     configDir?: string;
+    conversationKey?: string;
+    requestFingerprint?: string;
     session: AcpToolSession;
   }): ToolSessionRecord {
     this.#sweep();
@@ -100,6 +106,8 @@ export class ToolSessionRegistry {
       session: opts.session,
       mutex: new Mutex(),
       responseIds: new Set(),
+      conversationKey: opts.conversationKey,
+      requestFingerprint: opts.requestFingerprint,
       createdAt: Date.now(),
       lastUsed: Date.now(),
     };
@@ -141,20 +149,43 @@ export class ToolSessionRegistry {
       : undefined;
   }
 
+  findByConversationKey(
+    api: ToolApi,
+    ownerKey: string,
+    conversationKey: string,
+  ): ToolSessionRecord | undefined {
+    this.#sweep();
+    return [...this.#records].find(
+      (record) =>
+        record.api === api &&
+        record.ownerKey === ownerKey &&
+        record.conversationKey === conversationKey &&
+        (!record.session.closed || record.initialResult !== undefined),
+    );
+  }
+
   async collect(
     record: ToolSessionRecord,
     listener?: (event: ToolTurnEvent) => void,
   ): Promise<ToolTurnResult> {
-    return record.mutex.run(async () => {
+    if (record.initialResult) return record.initialResult;
+    record.initialResult = record.mutex.run(async () => {
       record.lastUsed = Date.now();
       try {
-        return await record.session.collect(listener);
+        const result = await record.session.collect(listener);
+        record.lastUsed = Date.now();
+        return result;
       } finally {
-        if (record.session.closed || record.session.terminal) {
+        if (
+          (record.session.closed || record.session.terminal) &&
+          !record.conversationKey
+        ) {
           this.remove(record);
         }
       }
     });
+    void record.initialResult.catch(() => this.remove(record));
+    return record.initialResult;
   }
 
   async resume(
@@ -211,8 +242,14 @@ export class ToolSessionRegistry {
   }
 
   #sweep(): void {
+    const completedCutoff = Date.now() - COMPLETED_REPLAY_TTL_MS;
     for (const record of this.#records) {
-      if (record.session.closed) this.remove(record);
+      if (
+        record.session.closed &&
+        (!record.conversationKey || record.lastUsed < completedCutoff)
+      ) {
+        this.remove(record);
+      }
     }
   }
 }
